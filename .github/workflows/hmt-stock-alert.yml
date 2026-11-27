@@ -1,0 +1,92 @@
+name: HMT stock alert
+
+on:
+  schedule:
+    # Every 10 minutes (GitHub may start runs a few minutes late at busy times).
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run"
+        type: choice
+        options: [check, test-telegram, diagnose]
+        default: check
+
+permissions:
+  contents: write   # only used for the monthly keep-alive commit
+
+concurrency:
+  group: hmt-stock-alert
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      MODE: ${{ github.event.inputs.mode || 'check' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          # The GitHub runner already has Google Chrome; download Chromium only if it's missing.
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            python -m playwright install --with-deps chromium
+          fi
+
+      - name: Restore memory of last run
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: hmt-state-${{ github.run_id }}
+          restore-keys: hmt-state-
+
+      - name: Check hmtwatches.in
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Optional tweaks: set these under Settings → Secrets and variables → Actions → Variables
+          REMIND_EVERY_MIN: ${{ vars.REMIND_EVERY_MIN || '30' }}
+          MAX_REMINDERS: ${{ vars.MAX_REMINDERS || '2' }}
+          HOMEPAGE_SCAN_EVERY_MIN: ${{ vars.HOMEPAGE_SCAN_EVERY_MIN || '60' }}
+          MAX_CHECKS_PER_RUN: ${{ vars.MAX_CHECKS_PER_RUN || '40' }}
+        run: python hmt_stock_alert.py --mode "$MODE"
+
+      - name: Save memory for next run
+        if: always() && env.MODE == 'check'
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: hmt-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload self-test files
+        if: always() && env.MODE == 'diagnose'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hmt-debug
+          path: debug/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # GitHub pauses scheduled workflows in repos with no commits for 60 days.
+      # This makes a tiny commit once a month so the alert never silently stops.
+      - name: Keep schedule alive
+        if: env.MODE == 'check'
+        run: |
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $((now - last)) -gt 2592000 ]; then
+            date -u > keepalive.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keepalive.txt
+            git commit -m "keep-alive"
+            git push
+          fi
